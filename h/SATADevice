@@ -17,6 +17,7 @@ typedef struct sata_device_s
     bool     lba48;
     char     model[44];
     char     firmware[20];
+    char     serial[24];
     device_info_t info;
 } sata_device_t;
 

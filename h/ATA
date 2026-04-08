@@ -63,11 +63,37 @@ enum
   ATACOMMAND_IDENTIFY_PACKET_DEVICE    = 0xA1,
   ATACOMMAND_READ_DMA                  = 0xC8,
   ATACOMMAND_WRITE_DMA                 = 0xCA,
+  ATACOMMAND_SMART                     = 0xB0,
   ATACOMMAND_STANDBY                   = 0xE2,
   ATACOMMAND_IDLE                      = 0xE3,
   ATACOMMAND_CHECK_POWER_MODE          = 0xE5,
   ATACOMMAND_IDENTIFY_DEVICE           = 0xEC,
 };
+
+/* SMART feature subcommands (used in the features register with ATACOMMAND_SMART) */
+enum
+{
+  ATASMART_READ_DATA                 = 0xD0,
+  ATASMART_READ_THRESHOLDS           = 0xD1,
+  ATASMART_EXECUTE_OFFLINE_IMMEDIATE = 0xD4,
+  ATASMART_READ_LOG                  = 0xD5,
+  ATASMART_ENABLE_OPERATIONS         = 0xD8,
+  ATASMART_RETURN_STATUS             = 0xDA,
+};
+
+/* SMART log page addresses (used in the LBA_Low register with ATASMART_READ_LOG) */
+enum
+{
+  SMART_LOG_SUMMARY_ERROR   = 0x01,
+  SMART_LOG_COMP_ERROR      = 0x02,
+  SMART_LOG_EXTENDED_ERROR  = 0x03,
+  SMART_LOG_SELF_TEST       = 0x06,
+  SMART_LOG_SELECTIVE       = 0x09,
+};
+
+/* Magic LBA values required in all SMART commands */
+#define SMART_LBA_MID  0x4F /**< Must be set in the LBA mid register for SMART commands */
+#define SMART_LBA_HIGH 0xC2 /**< Must be set in the LBA high register for SMART commands */
 
 /* Bits in the device byte of ATA commands */
 #define DEVICE_MAGIC 0xA0 /**< These bits must always be set for compatibility with older drives */
