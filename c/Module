@@ -91,6 +91,38 @@ static void get_string(uint16_t* ptr, char* buffer, unsigned size)
   }
 }
 
+static _kernel_oserror *sata_smart_command(sata_device_t *device,
+                                            uint8_t feature,
+                                            uint8_t count,
+                                            uint8_t lba_low,
+                                            void *buffer,
+                                            unsigned buf_size)
+{
+  uint32_t status, remain;
+  ataop_param_lba28_t params = {
+    .features = feature,
+    .count    = count,
+    .lba      = { lba_low, SMART_LBA_MID, SMART_LBA_HIGH },
+    .device   = DEVICE_MAGIC,
+    .command  = ATACOMMAND_SMART
+  };
+
+  unsigned flags = ATAOp_NoDRDY |
+                   (device->device_id << ATAOp_DeviceIDShift) |
+                   (device->port_id   << ATAOp_CPIDShift);
+  if (buffer != NULL && buf_size > 0)
+    flags |= ATAOp_TransRead;
+
+  return _swix(ATA_Op, _INR(0,5)|_OUT(0)|_OUT(4),
+               flags,
+               sizeof params,
+               &params,
+               buffer,
+               buf_size,
+               100,
+               &status, &remain);
+}
+
 static _kernel_oserror *identify_sata_device(unsigned handle, unsigned spec, unsigned port_id, unsigned device_id)
 {
   uint32_t status, remain;
@@ -148,6 +180,7 @@ static _kernel_oserror *identify_sata_device(unsigned handle, unsigned spec, uns
 
   get_string(info+27, device->model, 40);
   get_string(info+23, device->firmware, 8);
+  get_string(info+10, device->serial, 20);
 
   /* Initialize the device info structure */
   device->info.name = "sata";
@@ -174,6 +207,13 @@ static _kernel_oserror *identify_sata_device(unsigned handle, unsigned spec, uns
   }
 
   printf("%lld sectors of %d bytes\n", sectors, sector_size);
+
+  if (e == NULL)
+  {
+    _kernel_oserror *smart_e = sata_smart_command(device, ATASMART_ENABLE_OPERATIONS, 0, 0, NULL, 0);
+    if (smart_e)
+      dprintf(("", "SMART enable failed for %d/%d: %s\n", port_id, device_id, smart_e->errmess));
+  }
 
   return e;
 }
@@ -384,6 +424,203 @@ static _kernel_oserror *sata_read(sata_device_t *device, transfer_block_t *trans
 
 }
 
+/* Maximum number of SMART attributes in an ATA SMART data block */
+#define SMART_ATTRIBUTE_COUNT  30
+/* Offset of the first SMART attribute in the READ DATA / READ THRESHOLDS response */
+#define SMART_ATTRIBUTE_OFFSET  2
+/* Size of each SMART attribute entry in bytes */
+#define SMART_ATTRIBUTE_SIZE   12
+/* Size of a SMART data block in bytes */
+#define SMART_DATA_SIZE       512
+/* Self-test log: number of entries */
+#define SMART_SELFTEST_LOG_COUNT  21
+/* Self-test log: offset of first entry */
+#define SMART_SELFTEST_LOG_OFFSET  2
+/* Self-test log: size of each entry in bytes */
+#define SMART_SELFTEST_ENTRY_SIZE 24
+
+static _kernel_oserror *sata_device_op(sata_device_t *device, _kernel_swi_regs *r)
+{
+  switch (r->r[1])
+  {
+    case BlockDevice_DeviceOp_SerialNumber:
+      r->r[0] = (int)device->serial;
+      return NULL;
+
+    case BlockDevice_DeviceOp_ModelName:
+      r->r[0] = (int)device->model;
+      return NULL;
+
+    case BlockDevice_DeviceOp_Firmware:
+      r->r[0] = (int)device->firmware;
+      return NULL;
+
+    case BlockDevice_DeviceOp_SMART:
+    {
+      uint8_t data_buf[SMART_DATA_SIZE];
+      _kernel_oserror *e;
+      int i, count = 0;
+
+      e = sata_smart_command(device, ATASMART_READ_DATA, 0, 0, data_buf, sizeof data_buf);
+      if (e) return e;
+
+      /* Count non-zero (active) attribute entries */
+      for (i = 0; i < SMART_ATTRIBUTE_COUNT; i++)
+      {
+        uint8_t *entry = data_buf + SMART_ATTRIBUTE_OFFSET + i * SMART_ATTRIBUTE_SIZE;
+        if (entry[0] != 0)
+          count++;
+      }
+
+      /* Size-query path: caller passes NULL buffer or zero count */
+      if (r->r[2] == 0 || r->r[3] == 0)
+      {
+        r->r[3] = count;
+        return NULL;
+      }
+
+      /* Full path: also fetch thresholds */
+      uint8_t thresh_buf[SMART_DATA_SIZE];
+      e = sata_smart_command(device, ATASMART_READ_THRESHOLDS, 0, 0, thresh_buf, sizeof thresh_buf);
+      if (e) return e;
+
+      smart_attribute_t *out = (smart_attribute_t *)r->r[2];
+      int max_out = r->r[3];
+      int written = 0;
+
+      for (i = 0; i < SMART_ATTRIBUTE_COUNT && written < max_out; i++)
+      {
+        uint8_t *entry  = data_buf   + SMART_ATTRIBUTE_OFFSET + i * SMART_ATTRIBUTE_SIZE;
+        uint8_t *thresh = thresh_buf + SMART_ATTRIBUTE_OFFSET + i * SMART_ATTRIBUTE_SIZE;
+
+        if (entry[0] == 0)
+          continue;
+
+        uint8_t  id        = entry[0];
+        uint16_t raw_flags = (uint16_t)(entry[1] | ((uint16_t)entry[2] << 8));
+        uint8_t  current   = entry[3];
+        uint8_t  worst     = entry[4];
+        uint8_t  threshold = 0;
+        if (thresh[0] == id)
+          threshold = thresh[1];
+        else
+          dprintf(("", "SMART: threshold ID mismatch at index %d (attr %d, thresh %d)\n", i, id, thresh[0]));
+
+        smart_status_t status;
+        if (current <= threshold)
+          status = (raw_flags & 0x0001) ? BlockDevice_SMART_Status_Failure
+                                        : BlockDevice_SMART_Status_Warning;
+        else
+          status = BlockDevice_SMART_Status_OK;
+
+        out[written].status           = status;
+        out[written].flags            = 0;
+        out[written].type             = BlockDevice_SMART_Type_IDE;
+        out[written].id               = id;
+        out[written].data.words.value     = current;
+        out[written].data.words.threshold = threshold;
+        out[written].data.words.critical  = worst;
+        out[written].data.words.spare     = 0;
+        written++;
+      }
+
+      r->r[3] = written;
+      return NULL;
+    }
+
+    case BlockDevice_DeviceOp_SelfTest:
+    {
+      uint8_t subtype;
+      switch ((self_test_type_t)r->r[2])
+      {
+        case BlockDevice_SelfTest_Short:      subtype = 1;   break;
+        case BlockDevice_SelfTest_Long:       subtype = 2;   break;
+        case BlockDevice_SelfTest_Conveyance: subtype = 3;   break;
+        case BlockDevice_SelfTest_Extended:   subtype = 4;   break;
+        case BlockDevice_SelfTest_Abort:      subtype = 127; break;
+        default:                              subtype = 1;   break;
+      }
+      return sata_smart_command(device, ATASMART_EXECUTE_OFFLINE_IMMEDIATE,
+                                subtype, 0, NULL, 0);
+    }
+
+    case BlockDevice_DeviceOp_SelfTestLog:
+    {
+      if (r->r[2] == 0 || r->r[3] == 0)
+        return NULL;
+
+      uint8_t log_buf[SMART_DATA_SIZE];
+      _kernel_oserror *e = sata_smart_command(device, ATASMART_READ_LOG,
+                                              1, SMART_LOG_SELF_TEST, log_buf, sizeof log_buf);
+      if (e) return e;
+
+      self_test_result_t *out = (self_test_result_t *)r->r[2];
+      int max_out = r->r[3];
+      int written = 0;
+      int i;
+
+      for (i = 0; i < SMART_SELFTEST_LOG_COUNT && written < max_out; i++)
+      {
+        uint8_t *entry         = log_buf + SMART_SELFTEST_LOG_OFFSET + i * SMART_SELFTEST_ENTRY_SIZE;
+        uint8_t  test_type_byte = entry[0];
+        uint8_t  status_byte    = entry[1];
+
+        if (test_type_byte == 0)
+          continue; /* empty entry */
+
+        uint8_t completion_code    = (status_byte >> 4) & 0x0F;
+        uint8_t percentage_complete = (uint8_t)(100 - (status_byte & 0x0F) * 10);
+
+        self_test_result_status_t sts;
+        switch (completion_code)
+        {
+          case 0x0:            sts = BlockDevice_SelfTest_Status_Completed; break;
+          case 0x1: case 0x2:  sts = BlockDevice_SelfTest_Status_Aborted;   break;
+          case 0x3: case 0x4:
+          case 0x5: case 0x6:
+          case 0x7: case 0x8:  sts = BlockDevice_SelfTest_Status_Failed;    break;
+          case 0xF:            sts = BlockDevice_SelfTest_Status_Running;   break;
+          default:             sts = BlockDevice_SelfTest_Status_Unknown;   break;
+        }
+
+        self_test_type_t type;
+        switch (test_type_byte & 0x7F)
+        {
+          case 1:  type = BlockDevice_SelfTest_Short;      break;
+          case 2:  type = BlockDevice_SelfTest_Long;       break;
+          case 3:  type = BlockDevice_SelfTest_Conveyance; break;
+          case 4:  type = BlockDevice_SelfTest_Extended;   break;
+          default: type = (self_test_type_t)0;             break;
+        }
+
+        uint16_t timestamp_hours = (uint16_t)(entry[2] | ((uint16_t)entry[3] << 8));
+        uint32_t fail_lba_val    = (uint32_t)(entry[5] |
+                                              ((uint32_t)entry[6] << 8) |
+                                              ((uint32_t)entry[7] << 16) |
+                                              ((uint32_t)entry[8] << 24));
+
+        out[written].status     = sts;
+        out[written].reason     = completion_code;
+        out[written].percentage = percentage_complete;
+        out[written].segment    = entry[4];
+        out[written].test_type  = type;
+        out[written].if_type    = BlockDevice_InterfaceType_SATA;
+        out[written].test_time  = timestamp_hours;
+        out[written].fail_lba   = (completion_code >= 3 && completion_code <= 8)
+                                  ? (uint64_t)fail_lba_val : (uint64_t)-1;
+        memset(out[written].reserved, 0, sizeof(out[written].reserved));
+        written++;
+      }
+
+      r->r[3] = written;
+      return NULL;
+    }
+
+    default:
+      return NULL;
+  }
+}
+
 _kernel_oserror *driver_handler(_kernel_swi_regs *r, void *pw)
 {
   dprintf(("", "driver_handler for op %d on device %d\n", r->r[8], r->r[0]));
@@ -397,8 +634,9 @@ _kernel_oserror *driver_handler(_kernel_swi_regs *r, void *pw)
   case BlockDevices_Reason_Write:
   case BlockDevices_Reason_Verify:
     //return nvme_io(r->r[8], device, 0, (transfer_block_t *)r->r[2], pw);
+    break;
   case BlockDevices_Reason_DeviceOp:
-    //return nvme_device_op(device, r, pw);
+    return sata_device_op(device, r);
   case BlockDevices_Reason_MediaOp:
     //return nvme_media_op(device, r, pw);
   case BlockDevices_Reason_SectorOp:
@@ -409,4 +647,5 @@ _kernel_oserror *driver_handler(_kernel_swi_regs *r, void *pw)
   default:
     return 0;//&err_BadReason;
   }
+  return 0;
 }
